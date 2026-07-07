@@ -4,19 +4,13 @@ import './App.css'
 
 const log = createLogger('App')
 
-const MODELS = [
-  { id: 'onnx-community/BEN2-ONNX', label: 'BEN2 (MIT, melhor qualidade)', dtype: 'fp16' },
-  { id: 'onnx-community/BiRefNet-ONNX', label: 'BiRefNet (MIT, boa qualidade)', dtype: 'fp16' },
-  { id: 'onnx-community/BiRefNet_lite-ONNX', label: 'BiRefNet_lite (MIT, mais rápido)', dtype: 'fp16' },
-  { id: 'Xenova/modnet', label: 'MODNet (Apache 2.0, retratos, rápido)', dtype: 'fp32' },
-]
+const MODEL = { id: 'onnx-community/BEN2-ONNX', dtype: 'fp16' }
 
 type Status = 'idle' | 'loading-model' | 'processing' | 'done' | 'error'
 
 function App() {
   log.debug('App component render')
 
-  const [selectedModel, setSelectedModel] = useState(MODELS[0].id)
   const [inputImage, setInputImage] = useState<string | null>(null)
   const [outputUrl, setOutputUrl] = useState<string | null>(null)
   const [status, setStatus] = useState<Status>('idle')
@@ -72,7 +66,7 @@ function App() {
       return
     }
 
-    log.info('Starting background removal', { model: selectedModel })
+    log.info('Starting background removal', { model: MODEL.id })
     setStatus('loading-model')
     setStatusMessage('Preparando modelo...')
     setProgress(0)
@@ -91,14 +85,18 @@ function App() {
           case 'device-info':
             log.info('Inference device detected', { device: msg.device })
             break
+          case 'status-message':
+            setStatusMessage(msg.message)
+            log.info('Worker status', { message: msg.message })
+            break
           case 'progress':
             setProgress(msg.progress)
             setStatusMessage(`Baixando modelo... ${msg.progress}%`)
             log.debug('Model download progress', { progress: msg.progress })
             break
           case 'model-loaded':
-            log.info('Model loaded in worker', { model: msg.model, loadTimeMs: msg.loadTimeMs })
-            setStatusMessage('Modelo carregado!')
+            log.info('Model loaded in worker', { model: msg.model, loadTimeMs: msg.loadTimeMs, device: msg.device })
+            setStatusMessage(`Modelo carregado! (${msg.device})`)
             break
           case 'inference-start':
             setStatus('processing')
@@ -134,9 +132,8 @@ function App() {
         workerRef.current = null
       }
 
-      const modelConfig = MODELS.find((m) => m.id === selectedModel)
       worker.postMessage(
-        { type: 'run', model: selectedModel, dtype: modelConfig?.dtype, imageData: arrayBuffer, mimeType: blob.type },
+        { type: 'run', model: MODEL.id, dtype: MODEL.dtype, imageData: arrayBuffer, mimeType: blob.type },
         [arrayBuffer]
       )
       log.info('Image sent to inference worker')
@@ -145,7 +142,7 @@ function App() {
       setStatus('error')
       setStatusMessage(`Erro: ${err.message || 'Falha ao processar'}`)
     }
-  }, [inputImage, selectedModel, getWorker])
+  }, [inputImage, getWorker])
 
   const downloadResult = useCallback(() => {
     if (!outputUrl) {
@@ -168,32 +165,12 @@ function App() {
     setProgress(0)
   }, [])
 
-  const handleModelChange = useCallback((e: React.ChangeEvent<HTMLSelectElement>) => {
-    const newModel = e.target.value
-    log.info('Model changed', { from: selectedModel, to: newModel })
-    setSelectedModel(newModel)
-  }, [selectedModel])
-
   const isProcessing = status === 'loading-model' || status === 'processing'
 
   return (
     <div className="app">
       <h1>✂️ Remover Fundo</h1>
       <p className="subtitle">Remoção de fundo local com IA — roda 100% no seu navegador</p>
-
-      <div className="model-selector">
-        <label htmlFor="model-select">Modelo:</label>
-        <select
-          id="model-select"
-          value={selectedModel}
-          onChange={handleModelChange}
-          disabled={isProcessing}
-        >
-          {MODELS.map((m) => (
-            <option key={m.id} value={m.id}>{m.label}</option>
-          ))}
-        </select>
-      </div>
 
       {!inputImage && (
         <div
