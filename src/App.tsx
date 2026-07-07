@@ -8,11 +8,19 @@ const MODEL = { id: 'onnx-community/BEN2-ONNX', dtype: 'fp16' }
 
 type Status = 'idle' | 'loading-model' | 'processing' | 'done' | 'error'
 
+interface ImageItem {
+  id: string
+  name: string
+  inputUrl: string
+  outputUrl: string | null
+  status: 'pending' | 'processing' | 'done' | 'error'
+  error?: string
+}
+
 function App() {
   log.debug('App component render')
 
-  const [inputImage, setInputImage] = useState<string | null>(null)
-  const [outputUrl, setOutputUrl] = useState<string | null>(null)
+  const [images, setImages] = useState<ImageItem[]>([])
   const [status, setStatus] = useState<Status>('idle')
   const [statusMessage, setStatusMessage] = useState('')
   const [progress, setProgress] = useState(0)
@@ -20,6 +28,7 @@ function App() {
 
   const fileInputRef = useRef<HTMLInputElement>(null)
   const workerRef = useRef<Worker | null>(null)
+  const processingRef = useRef(false)
 
   const getWorker = useCallback(() => {
     if (!workerRef.current) {
@@ -32,198 +41,216 @@ function App() {
     return workerRef.current
   }, [])
 
-  const handleFileSelect = useCallback((file: File) => {
-    log.info('File selected', { name: file.name, type: file.type, size: file.size })
-
-    if (!file.type.startsWith('image/')) {
-      log.warn('File rejected - not an image', { type: file.type })
+  const processNext = useCallback((items: ImageItem[], startIndex: number) => {
+    const nextIndex = items.findIndex((img, i) => i >= startIndex && img.status === 'pending')
+    if (nextIndex === -1) {
+      log.info('All images processed')
+      setStatus('done')
+      setStatusMessage('Todas as imagens processadas!')
+      processingRef.current = false
       return
     }
 
-    const url = URL.createObjectURL(file)
-    log.debug('Object URL created for input image', { url })
-    setInputImage(url)
-    setOutputUrl(null)
+    const item = items[nextIndex]
+    log.info('Processing image', { index: nextIndex, name: item.name, total: items.length })
+    setStatusMessage(`Processando ${nextIndex + 1}/${items.length}: ${item.name}`)
+
+    setImages((prev) => prev.map((img, i) => i === nextIndex ? { ...img, status: 'processing' } : img))
+
+    const worker = getWorker()
+
+    worker.onmessage = (e) => {
+      const msg = e.data
+      switch (msg.type) {
+        case 'device-info':
+          log.info('Inference device detected', { device: msg.device })
+          break
+        case 'status-message':
+          setStatusMessage(msg.message)
+          log.info('Worker status', { message: msg.message })
+          break
+        case 'progress':
+          setProgress(msg.progress)
+          setStatusMessage(`Baixando modelo... ${msg.progress}%`)
+          log.debug('Model download progress', { progress: msg.progress })
+          break
+        case 'model-loaded':
+          log.info('Model loaded in worker', { model: msg.model, loadTimeMs: msg.loadTimeMs, device: msg.device })
+          setStatusMessage(`Modelo carregado! (${msg.device}) — Processando ${nextIndex + 1}/${items.length}`)
+          break
+        case 'inference-start':
+          setStatus('processing')
+          setStatusMessage(`Removendo fundo ${nextIndex + 1}/${items.length}: ${item.name}`)
+          setProgress(0)
+          log.info('Inference started in worker')
+          break
+        case 'heartbeat':
+          log.info('Worker heartbeat', { elapsedSeconds: msg.elapsedSeconds })
+          setStatusMessage(`Removendo fundo ${nextIndex + 1}/${items.length}: ${item.name} (${msg.elapsedSeconds}s)`)
+          break
+        case 'inference-complete': {
+          const resultBlob = new Blob([msg.imageData], { type: 'image/png' })
+          const url = URL.createObjectURL(resultBlob)
+          log.info('Image processed', { index: nextIndex, name: item.name, inferenceTimeMs: msg.inferenceTimeMs })
+
+          setImages((prev) => {
+            const updated = prev.map((img, i) => i === nextIndex ? { ...img, outputUrl: url, status: 'done' as const } : img)
+            setTimeout(() => processNext(updated, nextIndex + 1), 100)
+            return updated
+          })
+          break
+        }
+        case 'error':
+          log.error('Worker reported error', { message: msg.message, index: nextIndex })
+          setImages((prev) => {
+            const updated = prev.map((img, i) => i === nextIndex ? { ...img, status: 'error' as const, error: msg.message } : img)
+            setTimeout(() => processNext(updated, nextIndex + 1), 100)
+            return updated
+          })
+          break
+      }
+    }
+
+    worker.onerror = (err) => {
+      log.error('Worker crashed', { message: err.message })
+      setStatus('error')
+      setStatusMessage('Erro: Worker crashed')
+      workerRef.current = null
+      processingRef.current = false
+    }
+
+    fetch(item.inputUrl)
+      .then((r) => r.blob())
+      .then((blob) => blob.arrayBuffer().then((buf) => ({ buf, type: blob.type })))
+      .then(({ buf, type }) => {
+        worker.postMessage(
+          { type: 'run', model: MODEL.id, dtype: MODEL.dtype, imageData: buf, mimeType: type },
+          [buf]
+        )
+      })
+      .catch((err) => {
+        log.error('Failed to fetch image for worker', { error: err.message })
+        setImages((prev) => {
+          const updated = prev.map((img, i) => i === nextIndex ? { ...img, status: 'error' as const, error: err.message } : img)
+          setTimeout(() => processNext(updated, nextIndex + 1), 100)
+          return updated
+        })
+      })
+  }, [getWorker])
+
+  const handleFiles = useCallback((files: FileList | File[]) => {
+    const imageFiles = Array.from(files).filter((f) => f.type.startsWith('image/'))
+    if (imageFiles.length === 0) {
+      log.warn('No valid image files selected')
+      return
+    }
+
+    log.info('Files selected', { count: imageFiles.length, names: imageFiles.map((f) => f.name) })
+
+    const newItems: ImageItem[] = imageFiles.map((file) => ({
+      id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      name: file.name,
+      inputUrl: URL.createObjectURL(file),
+      outputUrl: null,
+      status: 'pending',
+    }))
+
+    setImages((prev) => [...prev, ...newItems])
     setStatus('idle')
   }, [])
 
   const handleDrop = useCallback((e: React.DragEvent) => {
     e.preventDefault()
-    log.info('File dropped via drag-and-drop')
-    const file = e.dataTransfer.files[0]
-    if (file) handleFileSelect(file)
-  }, [handleFileSelect])
+    log.info('Files dropped via drag-and-drop')
+    handleFiles(e.dataTransfer.files)
+  }, [handleFiles])
 
   const handleInputChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
-    log.info('File selected via input dialog')
-    const file = e.target.files?.[0]
-    if (file) handleFileSelect(file)
-  }, [handleFileSelect])
+    log.info('Files selected via input dialog')
+    if (e.target.files) handleFiles(e.target.files)
+    e.target.value = ''
+  }, [handleFiles])
 
-  const removeBackground = useCallback(async () => {
-    if (!inputImage) {
-      log.warn('removeBackground called without input image')
+  const startProcessing = useCallback(() => {
+    const pending = images.filter((img) => img.status === 'pending')
+    if (pending.length === 0) {
+      log.warn('No pending images to process')
       return
     }
 
-    log.info('Starting background removal', { model: MODEL.id })
+    log.info('Starting batch processing', { total: images.length, pending: pending.length })
+    processingRef.current = true
     setStatus('loading-model')
     setStatusMessage('Preparando modelo...')
     setProgress(0)
+    processNext(images, 0)
+  }, [images, processNext])
 
-    try {
-      const response = await fetch(inputImage)
-      const blob = await response.blob()
-      const arrayBuffer = await blob.arrayBuffer()
-      log.info('Image fetched for worker', { size: arrayBuffer.byteLength, mimeType: blob.type })
-
-      const worker = getWorker()
-
-      worker.onmessage = (e) => {
-        const msg = e.data
-        switch (msg.type) {
-          case 'device-info':
-            log.info('Inference device detected', { device: msg.device })
-            break
-          case 'status-message':
-            setStatusMessage(msg.message)
-            log.info('Worker status', { message: msg.message })
-            break
-          case 'progress':
-            setProgress(msg.progress)
-            setStatusMessage(`Baixando modelo... ${msg.progress}%`)
-            log.debug('Model download progress', { progress: msg.progress })
-            break
-          case 'model-loaded':
-            log.info('Model loaded in worker', { model: msg.model, loadTimeMs: msg.loadTimeMs, device: msg.device })
-            setStatusMessage(`Modelo carregado! (${msg.device})`)
-            break
-          case 'inference-start':
-            setStatus('processing')
-            setStatusMessage('Removendo fundo...')
-            setProgress(0)
-            log.info('Inference started in worker')
-            break
-          case 'heartbeat':
-            log.info('Worker heartbeat', { elapsedSeconds: msg.elapsedSeconds })
-            setStatusMessage(`Removendo fundo... (${msg.elapsedSeconds}s)`)
-            break
-          case 'inference-complete': {
-            const resultBlob = new Blob([msg.imageData], { type: 'image/png' })
-            const url = URL.createObjectURL(resultBlob)
-            setOutputUrl(url)
-            setStatus('done')
-            setStatusMessage('Pronto!')
-            log.info('Background removal complete', { inferenceTimeMs: msg.inferenceTimeMs, totalTimeMs: msg.totalTimeMs })
-            break
-          }
-          case 'error':
-            setStatus('error')
-            setStatusMessage(`Erro: ${msg.message}`)
-            log.error('Worker reported error', { message: msg.message })
-            break
-        }
-      }
-
-      worker.onerror = (err) => {
-        log.error('Worker crashed', { message: err.message })
-        setStatus('error')
-        setStatusMessage('Erro: Worker crashed')
-        workerRef.current = null
-      }
-
-      worker.postMessage(
-        { type: 'run', model: MODEL.id, dtype: MODEL.dtype, imageData: arrayBuffer, mimeType: blob.type },
-        [arrayBuffer]
-      )
-      log.info('Image sent to inference worker')
-    } catch (err: any) {
-      log.error('Failed to send image to worker', { error: err.message })
-      setStatus('error')
-      setStatusMessage(`Erro: ${err.message || 'Falha ao processar'}`)
-    }
-  }, [inputImage, getWorker])
-
-  const downloadResult = useCallback(() => {
-    if (!outputUrl) {
-      log.warn('downloadResult called without output')
-      return
-    }
-    log.info('Downloading result image')
+  const downloadResult = useCallback((item: ImageItem) => {
+    if (!item.outputUrl) return
+    log.info('Downloading result image', { name: item.name })
     const a = document.createElement('a')
-    a.href = outputUrl
-    a.download = 'sem-fundo.png'
+    a.href = item.outputUrl
+    a.download = item.name.replace(/\.[^.]+$/, '') + '-sem-fundo.png'
     a.click()
-  }, [outputUrl])
+  }, [])
+
+  const downloadAll = useCallback(() => {
+    const doneItems = images.filter((img) => img.outputUrl)
+    log.info('Downloading all results', { count: doneItems.length })
+    doneItems.forEach((item, i) => {
+      setTimeout(() => downloadResult(item), i * 200)
+    })
+  }, [images, downloadResult])
+
+  const removeImage = useCallback((id: string) => {
+    log.info('Removing image from list', { id })
+    setImages((prev) => prev.filter((img) => img.id !== id))
+  }, [])
 
   const reset = useCallback(() => {
-    log.info('Resetting state - new image')
-    setInputImage(null)
-    setOutputUrl(null)
+    log.info('Resetting all state')
+    setImages([])
     setStatus('idle')
     setStatusMessage('')
     setProgress(0)
   }, [])
 
   const isProcessing = status === 'loading-model' || status === 'processing'
+  const hasPending = images.some((img) => img.status === 'pending')
+  const hasDone = images.some((img) => img.outputUrl)
 
   return (
     <div className="app">
       <h1>✂️ Remover Fundo</h1>
       <p className="subtitle">Remoção de fundo local com IA — roda 100% no seu navegador</p>
 
-      {!inputImage && (
-        <div
-          className="upload-zone"
-          onClick={() => { log.debug('Upload zone clicked'); fileInputRef.current?.click() }}
-          onDrop={handleDrop}
-          onDragOver={(e) => { e.preventDefault(); e.currentTarget.classList.add('dragover') }}
-          onDragLeave={(e) => e.currentTarget.classList.remove('dragover')}
-          role="button"
-          tabIndex={0}
-          aria-label="Selecionar imagem"
-          onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { log.debug('Upload zone activated via keyboard'); fileInputRef.current?.click() } }}
-        >
-          <p>📁 Clique ou arraste uma imagem aqui</p>
-          <p className="hint">Suporta PNG, JPG, WebP</p>
-        </div>
-      )}
+      <div
+        className="upload-zone"
+        onClick={() => { log.debug('Upload zone clicked'); fileInputRef.current?.click() }}
+        onDrop={handleDrop}
+        onDragOver={(e) => { e.preventDefault(); e.currentTarget.classList.add('dragover') }}
+        onDragLeave={(e) => e.currentTarget.classList.remove('dragover')}
+        role="button"
+        tabIndex={0}
+        aria-label="Selecionar imagens"
+        onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { log.debug('Upload zone activated via keyboard'); fileInputRef.current?.click() } }}
+      >
+        <p>📁 Clique ou arraste imagens aqui</p>
+        <p className="hint">Suporta múltiplas imagens — PNG, JPG, WebP</p>
+      </div>
 
       <input
         ref={fileInputRef}
         type="file"
         accept="image/*"
+        multiple
         hidden
         onChange={handleInputChange}
       />
 
-      {inputImage && (
+      {images.length > 0 && (
         <>
-          <div className="images-container">
-            <div className="image-panel">
-              <h3>Original</h3>
-              <img src={inputImage} alt="Imagem original" />
-            </div>
-            <div className="image-panel">
-              <h3>Sem Fundo</h3>
-              {outputUrl ? (
-                <div className="checkerboard">
-                  <img
-                    src={outputUrl}
-                    alt="Imagem sem fundo"
-                    onClick={() => { log.info('Opening result in modal'); setModalImage(outputUrl) }}
-                    style={{ cursor: 'pointer' }}
-                    title="Clique para ver em tamanho real"
-                  />
-                </div>
-              ) : (
-                <p style={{ color: 'var(--text-muted)', fontSize: '0.9rem' }}>
-                  Clique em "Remover Fundo" para processar
-                </p>
-              )}
-            </div>
-          </div>
-
           {isProcessing && (
             <div className="progress-bar">
               <p className="status">{statusMessage}</p>
@@ -241,18 +268,26 @@ function App() {
             </div>
           )}
 
-          <div className="actions">
-            <button
-              className="btn btn-primary"
-              onClick={removeBackground}
-              disabled={isProcessing}
-            >
-              {isProcessing ? '⏳ Processando...' : '✂️ Remover Fundo'}
-            </button>
+          {status === 'done' && (
+            <div className="progress-bar">
+              <p className="status" style={{ color: '#4fc3f7' }}>{statusMessage}</p>
+            </div>
+          )}
 
-            {outputUrl && (
-              <button className="btn btn-secondary" onClick={downloadResult}>
-                💾 Salvar PNG
+          <div className="actions">
+            {hasPending && (
+              <button
+                className="btn btn-primary"
+                onClick={startProcessing}
+                disabled={isProcessing}
+              >
+                {isProcessing ? '⏳ Processando...' : `✂️ Remover Fundo (${images.filter((i) => i.status === 'pending').length})`}
+              </button>
+            )}
+
+            {hasDone && (
+              <button className="btn btn-secondary" onClick={downloadAll} disabled={isProcessing}>
+                💾 Salvar Todos
               </button>
             )}
 
@@ -261,11 +296,49 @@ function App() {
               onClick={reset}
               disabled={isProcessing}
             >
-              🔄 Nova Imagem
+              🔄 Limpar Tudo
             </button>
+          </div>
+
+          <div className="image-grid">
+            {images.map((item) => (
+              <div key={item.id} className={`image-card ${item.status}`}>
+                <div className="image-card-header">
+                  <span className="image-card-name" title={item.name}>{item.name}</span>
+                  {!isProcessing && (
+                    <button className="image-card-remove" onClick={() => removeImage(item.id)} aria-label="Remover">✕</button>
+                  )}
+                </div>
+                <div className="image-card-preview">
+                  {item.outputUrl ? (
+                    <div className="checkerboard">
+                      <img
+                        src={item.outputUrl}
+                        alt={`Resultado: ${item.name}`}
+                        onClick={() => { log.info('Opening result in modal'); setModalImage(item.outputUrl) }}
+                        style={{ cursor: 'pointer' }}
+                        title="Clique para ver em tamanho real"
+                      />
+                    </div>
+                  ) : (
+                    <img src={item.inputUrl} alt={item.name} />
+                  )}
+                  {item.status === 'processing' && (
+                    <div className="image-card-overlay">⏳</div>
+                  )}
+                  {item.status === 'error' && (
+                    <div className="image-card-overlay error">❌</div>
+                  )}
+                </div>
+                {item.outputUrl && (
+                  <button className="btn btn-small" onClick={() => downloadResult(item)}>💾</button>
+                )}
+              </div>
+            ))}
           </div>
         </>
       )}
+
       {modalImage && (
         <dialog
           className="image-modal"
